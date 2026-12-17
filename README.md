@@ -121,7 +121,14 @@ Momentum is measured on **total return**, but ThetaData's closes are raw (neithe
 
 Completeness guard: ThetaData posts a day's bar around 17:15 ET, an hour after the tool treats a close as posted (16:15 ET). If Yahoo has a session that ThetaData lacks, ThetaData's data is treated as incomplete and the run falls back to yfinance, so a run that evening never anchors one session early.
 
-The tool fetches each ticker's full history window in a single request, so a run makes **2 ThetaData requests** — well within the FREE plan's limits (EOD data only, 1 concurrent request, 20 requests per minute, history from 2023-06, at most 365 days per request).
+The tool fetches each ticker's full history window in a single request, so a run makes **2 ThetaData requests** of at most 365 days each. Any ThetaData stock plan is enough:
+
+| Plan | EOD history from | Concurrent requests | Dividends and splits |
+| --- | --- | --- | --- |
+| FREE | 2023-06 | 1 (20 per minute) | No |
+| VALUE | 2021-01 | 2 | No |
+
+VALUE also unlocks intraday data, which the tool does not use. ThetaData's dividend and split endpoints start at the STANDARD plan, so on FREE and VALUE alike those come from yfinance.
 
 ## Development
 

@@ -129,7 +129,7 @@ def load_prices(symbol: str, refresh: bool = False) -> Bars:
 
     yfinance with `auto_adjust=True` is used directly (rather than
     `dm.data.get_price_history`) because the 30-year window is far outside the
-    free ThetaData plan and PV's own numbers are total-return.
+    ThetaData plan's history and PV's own numbers are total-return.
     """
     path = CACHE_DIR / f"prices_{symbol}.csv"
     if not refresh:
