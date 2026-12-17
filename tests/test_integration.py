@@ -4,7 +4,6 @@ Run with: uv run pytest -m integration
 Skip with: uv run pytest -m "not integration"
 """
 
-import os
 import subprocess
 import warnings
 from datetime import date, timedelta
@@ -13,13 +12,11 @@ import pytest
 import requests
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
-from dotenv import load_dotenv
 
 from dm.cli import BOND_TICKER, INTL_TICKER, US_TICKER, build_signal
 from dm.data import (
     ThetaDataFallbackWarning,
     _get_price_history_thetadata,
-    _get_price_history_twelvedata,
     _get_total_return_history_thetadata,
     _thetadata_base_url,
     get_price_history,
@@ -28,47 +25,6 @@ from dm.data import (
 from dm.signals import month_end_closes
 
 pytestmark = pytest.mark.integration
-
-
-class TestTwelveDataIntegration:
-    """Integration tests for the TwelveData fetcher (skipped if no API key)."""
-
-    def setup_method(self):
-        load_dotenv()
-        if not os.getenv("TWELVEDATA_API_KEY"):
-            pytest.skip("TWELVEDATA_API_KEY not set")
-
-    def test_returns_six_months_of_bars(self):
-        end = date.today()
-        bars = _get_price_history_twelvedata("VOO", end - relativedelta(months=6), end)
-
-        assert len(bars) > 100
-        assert all(100 < close < 2000 for _, close in bars)
-
-    def test_closes_are_dividend_adjusted(self):
-        """TwelveData's default `adjust=splits` omits dividends; we ask for `all`.
-
-        The check is a real 6-month VXUS return against yfinance's
-        `auto_adjust=True` series over the same trading days — an unadjusted
-        series is off by tens of basis points, far outside this tolerance.
-        """
-        end = date.today() - relativedelta(days=5)
-        start = end - relativedelta(months=6)
-
-        td_bars = dict(_get_price_history_twelvedata(INTL_TICKER, start, end))
-        history = yf.Ticker(INTL_TICKER).history(start=start, end=end, auto_adjust=True)
-        history.index = history.index.tz_localize(None)
-        yf_bars = {
-            ts.date(): float(c) for ts, c in zip(history.index, history["Close"])
-        }
-
-        common = sorted(set(td_bars) & set(yf_bars))
-        assert len(common) > 100
-
-        td_return = td_bars[common[-1]] / td_bars[common[0]] - 1
-        yf_return = yf_bars[common[-1]] / yf_bars[common[0]] - 1
-
-        assert td_return == pytest.approx(yf_return, abs=0.0015)
 
 
 def _yahoo_total_return_closes(symbol: str, start: date, end: date) -> dict:

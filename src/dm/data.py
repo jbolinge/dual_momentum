@@ -16,7 +16,6 @@ import yfinance as yf
 from dotenv import load_dotenv
 from fredapi import Fred
 
-_TWELVEDATA_URL = "https://api.twelvedata.com/time_series"
 _THETADATA_DEFAULT_BASE_URL = "http://127.0.0.1:25503"
 _REQUEST_TIMEOUT_SECONDS = 10
 
@@ -45,55 +44,6 @@ def _reset_fallback_warning() -> None:
     """Reset the fallback-warning latch (for tests)."""
     global _fallback_warned
     _fallback_warned = False
-
-
-def _get_price_history_twelvedata(
-    symbol: str, start_date: date, end_date: date
-) -> list[tuple[date, float]]:
-    """Fetch daily close bars from TwelveData for `symbol` in [start_date, end_date].
-
-    Closes are dividend- and split-adjusted (`adjust=all`), i.e. total return.
-    TwelveData's default is `adjust=splits`, which drops dividends and
-    understates momentum lookbacks.
-
-    Raises:
-        ValueError: if TWELVEDATA_API_KEY is unset or the response has no bars.
-        RuntimeError: if the API returns a JSON error body.
-        requests.RequestException: on network or HTTP errors.
-    """
-    load_dotenv()
-    api_key = os.getenv("TWELVEDATA_API_KEY")
-    if not api_key:
-        raise ValueError("TWELVEDATA_API_KEY not found in environment")
-
-    response = requests.get(
-        _TWELVEDATA_URL,
-        params={
-            "symbol": symbol,
-            "interval": "1day",
-            "start_date": start_date.isoformat(),
-            # TwelveData's end_date is exclusive; ask for the next day so
-            # end_date's own bar is included.
-            "end_date": (end_date + timedelta(days=1)).isoformat(),
-            "adjust": "all",
-            "apikey": api_key,
-        },
-        timeout=_REQUEST_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    payload = response.json()
-
-    if payload.get("status") == "error":
-        raise RuntimeError(
-            f"TwelveData API error: {payload.get('message', 'unknown error')}"
-        )
-
-    values = payload.get("values", [])
-    if not values:
-        raise ValueError(f"No price data found for {symbol}")
-
-    bars = [(date.fromisoformat(v["datetime"][:10]), float(v["close"])) for v in values]
-    return [bar for bar in bars if start_date <= bar[0] <= end_date]
 
 
 def _thetadata_base_url() -> str:
@@ -182,7 +132,7 @@ def total_return_closes(
     Each split divides every earlier close by its ratio. Each dividend then
     multiplies every close before its ex-date by P / (P + dividend), where P is
     the last split-adjusted close before the ex-date; a dividend with no
-    earlier bar has no effect. This is TwelveData's `adjust=all` convention;
+    earlier bar has no effect. This is the `adjust=all` convention of the earlier provider;
     Yahoo's 1 - dividend / P differs by about (dividend / P)^2, up to ~3 bps on
     VXUS's December dividends.
     """

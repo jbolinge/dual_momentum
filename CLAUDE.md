@@ -36,7 +36,7 @@ uv run pytest tests/test_file.py::test_function_name -v
 ```
 src/dm/
 ├── cli.py          # Entry point, fetch orchestration, output formatting
-├── data.py         # Data fetching (TwelveData primary, yfinance fallback, FRED)
+├── data.py         # Data fetching (ThetaData primary, yfinance corporate actions + fallback, FRED)
 └── signals.py      # Pure signal engine: trailing/month-end windows, scores, decision rule
 tests/
 └── ...             # Mirror structure of src/dm/
@@ -45,7 +45,7 @@ tests/
 ### Data Flow
 
 1. `cli.py` fetches ~8 months of daily closes for VOO and VXUS (one request each) plus the DTB3 rate series, then hands them to the signal engine (`compute_signal_trailing` by default, `compute_signal` with `--month-end`)
-2. `data.py` fetches dividend-adjusted closes from TwelveData (`adjust=all`), falling back to yfinance (`auto_adjust=True`), and the 3-month T-bill series from FRED (DTB3)
+2. `data.py` fetches raw ThetaData closes and adjusts them locally to total return with Yahoo's dividends and splits (falling back to yfinance `auto_adjust=True` on any failure), and the 3-month T-bill series from FRED (DTB3)
 3. `signals.py` anchors on the latest shared close (or, with `--month-end`, the latest completed month end), computes 1/3/6-month total returns, weights them 33/33/34, and applies the dual-momentum rule
 
 ### Key Design Decisions
@@ -54,14 +54,16 @@ tests/
 - **Trailing windows (default)**: Anchor = the earlier of the two series' latest closes on or before today. An N-month window starts on the same calendar day N months before the anchor (`relativedelta`, clamped to shorter months); its base is the latest close on or before that date, and a base more than 10 days stale raises instead of stretching the window. Mid-month results will not match PV's published numbers — that is expected
 - **Month-end snapping**: When the anchor is its month's final close (`is_month_end_anchor`: no series has a later bar that month, and either the month has ended by `today` or no trading weekday remains after the anchor — weekends, Good Friday and Memorial Day excluded, the only holidays that can fall in a month's final days), window starts snap to prior months' last calendar days (Sep 30 → Aug 31, not Aug 30). This makes the trailing engine reproduce `compute_signal` exactly on month-end closes; a test enforces it
 - **`--month-end` mode**: Signals evaluated only at end-of-month closes and held the following month. Month M becomes eligible once its last calendar day arrives, so a mid-July run anchors on June 30. `session_date` keeps a month's last calendar day from qualifying before 4:15pm ET; without it (e.g. an explicit `today`), a pre-close run on that day would anchor on the second-to-last trading day (~3% historical signal-flip risk)
-- **Total return required**: Momentum is computed on dividend-adjusted closes. TwelveData defaults to `adjust=splits`, which understates 6-month returns by tens of basis points, so `adjust=all` is mandatory
+- **Total return required**: Momentum is computed on dividend-adjusted closes. ThetaData's EOD closes are raw and its corporate-action endpoints need a paid plan, so `total_return_closes` puts closes on a split-adjusted basis, then scales every close before each ex-date by `1 - dividend / last split-adjusted close before the ex-date`. Dividends and splits come from yfinance (`auto_adjust=False`); an empty Yahoo history raises rather than meaning "no dividends"
 - **Weighting**: 1, 3, and 6 month lookbacks weighted 33% / 33% / 34% (PV's weights), not equal thirds
 - **Risk-free rate**: FRED DTB3 (3-month T-bill). The window is split into one-month steps matching the equity windows; each step earns the annual rate observed on or before the step's start date divided by 12, and window returns compound the steps (`trailing_rf_returns`). At month ends this is PV's convention: month m earns the rate observed at the end of month m-1
 - **Decision rule**: Relative momentum picks the higher-scoring equity fund; absolute momentum swaps into VGIT only when that winner's score is strictly below the risk-free score
 - **Tiebreakers**: Equal equity scores prefer VOO; a winner tied with the risk-free score stays in equities
 - **Missing data handling**: If no observation exists for a target date, use the most recent data prior to that date
 - **Run date**: `main` dates a run with `session_date` — today after 4:15pm America/New_York, else yesterday — so a provider's live in-progress bar is never priced as a close. Tests pass `today` explicitly
-- **TwelveData `end_date` is exclusive**: `data.py` requests `end_date + 1 day` and filters to `[start, end]`; yfinance's `end` is exclusive too and gets the same +1 day
+- **Date bounds**: ThetaData's `start_date`/`end_date` are both inclusive and a bar's session date is its `created` date; yfinance's `end` is exclusive and gets a +1 day. Both are filtered to `[start, end]`
+- **ThetaData FREE plan**: EOD only, 1 concurrent request, 20 requests/minute, history from 2023-06, max 365 days per request. A run makes two sequential requests (VOO, VXUS). The Theta Terminal must be running; its base URL is `THETADATA_BASE_URL`
+- **Completeness guard**: ThetaData posts its EOD bar at about 17:15 ET, but `cli.py` treats closes as posted at 16:15 ET. If Yahoo has a session later than ThetaData's last bar, ThetaData is treated as incomplete and the fallback fires, so `--month-end` on a month's last evening cannot silently anchor one session early
 - **Staleness guards**: the trailing anchor must be within 10 days of the run date, and each base close within 10 days of its window start; otherwise `ValueError`
 
 ## Environment
@@ -69,7 +71,7 @@ tests/
 Requires `.env` file with:
 ```
 FRED_API_KEY=your_api_key_here
-TWELVEDATA_API_KEY=your_api_key_here
+THETADATA_BASE_URL=http://127.0.0.1:25503
 ```
 
 ## Development Approach

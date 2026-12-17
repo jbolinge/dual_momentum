@@ -107,19 +107,21 @@ claim covers the month-end mode.
 
 ## Configuration
 
-Create a `.env` file with your API keys:
+Create a `.env` file:
 
 ```
 FRED_API_KEY=your_api_key_here
-TWELVEDATA_API_KEY=your_api_key_here
+THETADATA_BASE_URL=http://127.0.0.1:25503
 ```
 
 - **FRED** — free key from the [Federal Reserve Bank of St. Louis](https://fred.stlouisfed.org/docs/api/api_key.html). Used for the 3-month Treasury bill rate (series `DTB3`).
-- **Twelve Data** — free key from [twelvedata.com](https://twelvedata.com/). Used as the primary source for ETF prices. If the key is missing or the API is unreachable, the tool automatically falls back to yfinance and prints a warning to stderr.
+- **ThetaData** — the Theta Terminal must be running locally; `THETADATA_BASE_URL` points at it (no API key). Used as the primary source for ETF closes. If the Terminal is unreachable or returns an error, the tool automatically falls back to yfinance and prints a warning to stderr.
 
-Momentum is measured on **total return**, so both sources are asked for dividend-adjusted closes (`adjust=all` on Twelve Data, whose default `adjust=splits` omits dividends; `auto_adjust=True` on yfinance).
+Momentum is measured on **total return**, but ThetaData's closes are raw (neither split- nor dividend-adjusted), and its corporate-action endpoints need a paid plan. The tool therefore fetches dividends and splits from yfinance (`auto_adjust=False`) and adjusts the closes locally. The yfinance fallback uses `auto_adjust=True` directly.
 
-The tool fetches each ticker's full history window in a single request and resolves the 1/3/6-month lookbacks locally, so a run consumes **2 Twelve Data credits** (one per ticker) — comfortably below the free tier's 8-credits-per-minute limit.
+Completeness guard: ThetaData posts a day's bar around 17:15 ET, an hour after the tool treats a close as posted (16:15 ET). If Yahoo has a session later than ThetaData's last bar, ThetaData's data is treated as incomplete and the run falls back to yfinance, so a run that evening never anchors one session early.
+
+The tool fetches each ticker's full history window in a single request, so a run makes **2 ThetaData requests** — well within the FREE plan's limits (EOD data only, 1 concurrent request, 20 requests per minute, history from 2023-06, at most 365 days per request).
 
 ## Development
 

@@ -5,14 +5,12 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
-import requests
 
 from dm.data import (
     CorporateActions,
     ThetaDataFallbackWarning,
     _get_corporate_actions_yfinance,
     _get_price_history_thetadata,
-    _get_price_history_twelvedata,
     _get_price_history_yfinance,
     _get_total_return_history_thetadata,
     get_price_history,
@@ -135,149 +133,6 @@ class TestGetTBillRates:
 
         with pytest.raises(ValueError, match="No T-bill rate data"):
             get_tbill_rates(date(2024, 1, 1), date(2024, 1, 10))
-
-
-def _td_response(values: list[dict] | None = None, body: dict | None = None) -> Mock:
-    """Build a mock `requests.Response` for TwelveData."""
-    resp = Mock(status_code=200)
-    if body is not None:
-        resp.json.return_value = body
-    else:
-        resp.json.return_value = {"meta": {"symbol": "VOO"}, "values": values or []}
-    resp.raise_for_status = Mock()
-    return resp
-
-
-class TestGetPriceHistoryTwelveData:
-    """Tests for `_get_price_history_twelvedata` — the wide-window TwelveData fetcher."""
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_returns_list_of_bars(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            values=[
-                {"datetime": "2024-01-10", "close": "102.00"},
-                {"datetime": "2024-01-09", "close": "101.00"},
-                {"datetime": "2024-01-08", "close": "100.00"},
-            ],
-        )
-
-        bars = _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
-
-        assert sorted(bars) == [
-            (date(2024, 1, 8), 100.0),
-            (date(2024, 1, 9), 101.0),
-            (date(2024, 1, 10), 102.0),
-        ]
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_sends_start_and_end_date_params(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            values=[{"datetime": "2024-06-10", "close": "500.00"}],
-        )
-
-        _get_price_history_twelvedata("VOO", date(2024, 1, 10), date(2024, 6, 10))
-
-        args, kwargs = mock_get.call_args
-        assert args[0] == "https://api.twelvedata.com/time_series"
-        params = kwargs["params"]
-        assert params["symbol"] == "VOO"
-        assert params["interval"] == "1day"
-        assert params["apikey"] == "fake_key"
-        assert params["start_date"] == "2024-01-10"
-        # TwelveData's end_date is exclusive; ask for the day after so the
-        # caller's end date is included.
-        assert params["end_date"] == "2024-06-11"
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_drops_bars_after_the_end_date(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            values=[
-                {"datetime": "2024-06-11", "close": "999.00"},
-                {"datetime": "2024-06-10", "close": "500.00"},
-            ],
-        )
-
-        bars = _get_price_history_twelvedata(
-            "VOO", date(2024, 1, 10), date(2024, 6, 10)
-        )
-
-        assert bars == [(date(2024, 6, 10), 500.0)]
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_requests_dividend_adjusted_closes(self, mock_getenv, mock_get):
-        """Momentum needs total return: TwelveData must adjust for dividends.
-
-        TwelveData defaults to `adjust=splits`, which leaves dividends out and
-        understates 6-month returns by tens of basis points.
-        """
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            values=[{"datetime": "2024-06-10", "close": "500.00"}],
-        )
-
-        _get_price_history_twelvedata("VXUS", date(2024, 1, 10), date(2024, 6, 10))
-
-        assert mock_get.call_args.kwargs["params"]["adjust"] == "all"
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_parses_iso_datetime_with_time_component(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            values=[{"datetime": "2024-01-10T00:00:00Z", "close": "99.50"}],
-        )
-
-        bars = _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
-
-        assert bars == [(date(2024, 1, 10), 99.5)]
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_raises_when_api_key_missing(self, mock_getenv, mock_get):
-        mock_getenv.return_value = None
-
-        with pytest.raises(ValueError, match="TWELVEDATA_API_KEY"):
-            _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
-
-        mock_get.assert_not_called()
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_raises_on_empty_values(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(values=[])
-
-        with pytest.raises(ValueError, match="No price data"):
-            _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_raises_on_api_error_body(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        mock_get.return_value = _td_response(
-            body={"code": 429, "message": "Rate limit", "status": "error"},
-        )
-
-        with pytest.raises(RuntimeError, match="Rate limit"):
-            _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
-
-    @patch("dm.data.requests.get")
-    @patch("dm.data.os.getenv")
-    def test_raises_on_http_error(self, mock_getenv, mock_get):
-        mock_getenv.return_value = "fake_key"
-        resp = Mock(status_code=500)
-        resp.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
-        mock_get.return_value = resp
-
-        with pytest.raises(requests.HTTPError):
-            _get_price_history_twelvedata("VOO", date(2024, 1, 1), date(2024, 1, 10))
 
 
 class TestGetPriceHistoryYFinance:
@@ -590,8 +445,8 @@ class TestTotalReturnCloses:
             (D4, 103.0),
         ]
 
-    def test_dividend_factor_matches_twelvedata_adjust_all(self):
-        """TwelveData's adjust=all, the provider being replaced, scales by
+    def test_dividend_factor_matches_adjust_all_convention(self):
+        """The adjust=all convention (the earlier provider's) scales by
         P / (P + dividend), not Yahoo's 1 - dividend / P. The two differ by
         about (dividend / P)^2: up to ~3 bps on VXUS's December dividends."""
         bars = [(D1, 10.0), (D2, 10.0), (D3, 10.0)]
