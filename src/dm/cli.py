@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
 
-from dm.data import TwelveDataFallbackWarning, get_price_history, get_tbill_rates
+from dm.data import ThetaDataFallbackWarning, get_price_history, get_tbill_rates
 from dm.signals import (
     LOOKBACKS,
     SignalResult,
@@ -49,7 +49,7 @@ def session_date(now: datetime) -> date:
 def build_signal(today: date, month_end: bool = False) -> SignalResult:
     """Fetch prices and T-bill rates, then evaluate the dual-momentum rule.
 
-    One price-history request per equity (two TwelveData credits per run); the
+    One price-history request per equity (two ThetaData requests per run); the
     lookbacks are resolved locally. By default the 1/3/6-month windows trail
     back from the latest close on or before `today`; with `month_end`, they are
     PV's month-end-to-month-end windows at the last completed month end.
@@ -159,12 +159,12 @@ def _configure_warnings() -> None:
         module="yfinance.*",
     )
 
-    # Render TwelveData fallback warnings cleanly to stderr (no file/lineno noise).
+    # Render ThetaData fallback warnings cleanly to stderr (no file/lineno noise).
     # The warning itself is latched in dm.data and fires at most once per run.
     default_showwarning = warnings.showwarning
 
     def showwarning(message, category, filename, lineno, file=None, line=None):
-        if issubclass(category, TwelveDataFallbackWarning):
+        if issubclass(category, ThetaDataFallbackWarning):
             print(f"Warning: {message}", file=sys.stderr)
             return
         default_showwarning(message, category, filename, lineno, file, line)
