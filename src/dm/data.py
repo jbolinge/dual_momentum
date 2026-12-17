@@ -180,9 +180,11 @@ def total_return_closes(
     """Adjust ascending raw closes for splits, then dividends (total return).
 
     Each split divides every earlier close by its ratio. Each dividend then
-    multiplies every close before its ex-date by
-    (1 - dividend / last split-adjusted close before the ex-date); a dividend
-    with no earlier bar has no effect.
+    multiplies every close before its ex-date by P / (P + dividend), where P is
+    the last split-adjusted close before the ex-date; a dividend with no
+    earlier bar has no effect. This is TwelveData's `adjust=all` convention;
+    Yahoo's 1 - dividend / P differs by about (dividend / P)^2, up to ~3 bps on
+    VXUS's December dividends.
     """
     split_adjusted = [
         (day, close / math.prod(r for ex, r in splits if day < ex))
@@ -193,7 +195,7 @@ def total_return_closes(
     for ex_date, amount in dividends:
         earlier = [close for day, close in split_adjusted if day < ex_date]
         if earlier:
-            factors.append((ex_date, 1 - amount / earlier[-1]))
+            factors.append((ex_date, earlier[-1] / (earlier[-1] + amount)))
 
     return [
         (day, close * math.prod(f for ex, f in factors if day < ex))
