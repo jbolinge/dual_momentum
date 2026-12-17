@@ -1,16 +1,19 @@
 """Tests for CLI orchestration and output."""
 
 import re
+import warnings
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 import pytest
 
+from dm import data
 from dm.cli import (
     BOND_TICKER,
     INTL_TICKER,
     US_TICKER,
+    _configure_warnings,
     build_signal,
     format_output,
     main,
@@ -494,3 +497,20 @@ class TestMain:
         would silently report partial-month returns."""
         with pytest.raises(SystemExit):
             main(today=TODAY, argv=["--now"])
+
+
+class TestConfigureWarnings:
+    """The ThetaData fallback warning reaches stderr as one clean line."""
+
+    def test_fallback_warning_prints_a_plain_line_to_stderr(self, capsys):
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            _configure_warnings()
+            warnings.warn(
+                "ThetaData unavailable (down); using yfinance fallback",
+                data.ThetaDataFallbackWarning,
+            )
+
+        assert capsys.readouterr().err == (
+            "Warning: ThetaData unavailable (down); using yfinance fallback\n"
+        )

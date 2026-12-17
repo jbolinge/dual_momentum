@@ -6,15 +6,25 @@ Skip with: uv run pytest -m "not integration"
 
 import os
 import subprocess
-from datetime import date
+import warnings
+from datetime import date, timedelta
 
 import pytest
+import requests
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
 from dotenv import load_dotenv
 
 from dm.cli import BOND_TICKER, INTL_TICKER, US_TICKER, build_signal
-from dm.data import _get_price_history_twelvedata, get_price_history, get_tbill_rates
+from dm.data import (
+    ThetaDataFallbackWarning,
+    _get_price_history_thetadata,
+    _get_price_history_twelvedata,
+    _get_total_return_history_thetadata,
+    _thetadata_base_url,
+    get_price_history,
+    get_tbill_rates,
+)
 from dm.signals import month_end_closes
 
 pytestmark = pytest.mark.integration
@@ -59,6 +69,64 @@ class TestTwelveDataIntegration:
         yf_return = yf_bars[common[-1]] / yf_bars[common[0]] - 1
 
         assert td_return == pytest.approx(yf_return, abs=0.0015)
+
+
+def _yahoo_total_return_closes(symbol: str, start: date, end: date) -> dict:
+    history = yf.Ticker(symbol).history(start=start, end=end, auto_adjust=True)
+    history.index = history.index.tz_localize(None)
+    return {ts.date(): float(c) for ts, c in zip(history.index, history["Close"])}
+
+
+def _window_return(bars: dict, days: list[date]) -> float:
+    return bars[days[-1]] / bars[days[0]] - 1
+
+
+class TestThetaDataIntegration:
+    """Integration tests for the ThetaData path (skipped if the server is down)."""
+
+    def setup_method(self):
+        try:
+            requests.get(_thetadata_base_url(), timeout=3)
+        except requests.RequestException:
+            pytest.skip(f"ThetaData server unreachable at {_thetadata_base_url()}")
+
+    def test_returns_six_months_of_raw_bars(self):
+        end = date.today() - timedelta(days=1)
+        bars = _get_price_history_thetadata(
+            US_TICKER, end - relativedelta(months=6), end
+        )
+
+        assert len(bars) > 100
+        assert bars == sorted(bars)
+        assert all(100 < close < 2000 for _, close in bars)
+
+    def test_six_month_total_return_matches_yahoo(self):
+        """Theta's closes are raw; with Yahoo's dividends and splits applied, a
+        6-month VXUS return must match Yahoo's `auto_adjust=True` series. VXUS
+        pays quarterly, so the raw return is off by well over the tolerance.
+        """
+        end = date.today() - relativedelta(days=5)
+        start = end - relativedelta(months=6)
+
+        raw = dict(_get_price_history_thetadata(INTL_TICKER, start, end))
+        adjusted = dict(_get_total_return_history_thetadata(INTL_TICKER, start, end))
+        yahoo = _yahoo_total_return_closes(INTL_TICKER, start, end)
+
+        common = sorted(set(adjusted) & set(yahoo))
+        assert len(common) > 100
+
+        theta_return = _window_return(adjusted, common)
+        assert theta_return == pytest.approx(_window_return(yahoo, common), abs=0.0005)
+        assert abs(_window_return(raw, common) - theta_return) > 0.001
+
+    def test_get_price_history_uses_thetadata_without_falling_back(self):
+        end = date.today() - timedelta(days=1)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ThetaDataFallbackWarning)
+            bars = get_price_history(US_TICKER, end - relativedelta(months=8), end)
+
+        assert len(bars) > 150
 
 
 class TestPriceHistoryIntegration:
