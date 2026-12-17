@@ -533,6 +533,18 @@ class TestGetTotalReturnHistoryThetaData:
 
     @patch("dm.data._get_corporate_actions_yfinance")
     @patch("dm.data._get_price_history_thetadata")
+    def test_raises_when_a_mid_range_session_is_missing(self, mock_theta, mock_actions):
+        """A hole would silently move a window's base to an earlier close."""
+        mock_theta.return_value = [(D1, 100.0), (D3, 102.0)]
+        mock_actions.return_value = CorporateActions(
+            dividends=[], splits=[], sessions=[D1, D2, D3]
+        )
+
+        with pytest.raises(ValueError, match=str(D2)):
+            _get_total_return_history_thetadata("VOO", D1, D3)
+
+    @patch("dm.data._get_corporate_actions_yfinance")
+    @patch("dm.data._get_price_history_thetadata")
     def test_raises_when_yahoo_has_a_later_session(self, mock_theta, mock_actions):
         """Theta posts its EOD bar ~17:15 ET; between the CLI's 16:15 cutoff and
         then, Theta's newest session is missing and the anchor would slip."""
