@@ -582,12 +582,26 @@ class TestTotalReturnCloses:
 
         adjusted = total_return_closes(bars, [(D3, 1.02)], [])
 
-        # factor = 1 - 1.02 / 102 (the last close before the ex-date) = 0.99
+        # factor = 102 / (102 + 1.02), from the last close before the ex-date
         assert adjusted == [
-            (D1, pytest.approx(99.0)),
-            (D2, pytest.approx(100.98)),
+            (D1, pytest.approx(100.0 / 1.01)),
+            (D2, pytest.approx(102.0 / 1.01)),
             (D3, 101.0),
             (D4, 103.0),
+        ]
+
+    def test_dividend_factor_matches_twelvedata_adjust_all(self):
+        """TwelveData's adjust=all, the provider being replaced, scales by
+        P / (P + dividend), not Yahoo's 1 - dividend / P. The two differ by
+        about (dividend / P)^2: up to ~3 bps on VXUS's December dividends."""
+        bars = [(D1, 10.0), (D2, 10.0), (D3, 10.0)]
+
+        adjusted = total_return_closes(bars, [(D3, 10.0)], [])
+
+        assert adjusted == [
+            (D1, pytest.approx(5.0)),
+            (D2, pytest.approx(5.0)),
+            (D3, 10.0),
         ]
 
     def test_dividend_between_bars_uses_the_last_earlier_close(self):
@@ -595,7 +609,7 @@ class TestTotalReturnCloses:
 
         adjusted = total_return_closes(bars, [(D2, 1.0)], [])
 
-        assert adjusted == [(D1, pytest.approx(99.0)), (D3, 101.0)]
+        assert adjusted == [(D1, pytest.approx(100.0 * 100 / 101)), (D3, 101.0)]
 
     def test_dividend_with_no_earlier_bar_has_no_effect(self):
         bars = [(D2, 100.0), (D3, 101.0)]
@@ -622,7 +636,7 @@ class TestTotalReturnCloses:
         adjusted = total_return_closes(bars, [(D2, 1.0)], [(D3, 2.0)])
 
         assert adjusted == [
-            (D1, pytest.approx(99.0)),
+            (D1, pytest.approx(100.0 * 100 / 101)),
             (D2, pytest.approx(102.0)),
             (D3, 101.0),
         ]
@@ -632,10 +646,10 @@ class TestTotalReturnCloses:
 
         adjusted = total_return_closes(bars, [(D2, 1.0), (D3, 2.0)], [])
 
-        # D3's factor is 1 - 2/100, from D2's raw close, not its adjusted 99.
+        # D3's factor is 100 / (100 + 2), from D2's raw close, not its adjusted one.
         assert adjusted == [
-            (D1, pytest.approx(100.0 * 0.99 * 0.98)),
-            (D2, pytest.approx(98.0)),
+            (D1, pytest.approx(100.0 * 100 / 101 * 100 / 102)),
+            (D2, pytest.approx(100.0 * 100 / 102)),
             (D3, 100.0),
         ]
 
@@ -657,7 +671,7 @@ class TestGetTotalReturnHistoryThetaData:
         mock_theta.assert_called_once_with("VOO", D1, D3)
         mock_actions.assert_called_once_with("VOO", D1, D3)
         assert bars == [
-            (D1, pytest.approx(99.0)),
+            (D1, pytest.approx(100.0 * 100 / 101)),
             (D2, pytest.approx(102.0)),
             (D3, 101.0),
         ]
