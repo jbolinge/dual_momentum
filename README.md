@@ -119,7 +119,7 @@ THETADATA_BASE_URL=http://127.0.0.1:25503
 
 Momentum is measured on **total return**, but ThetaData's closes are raw (neither split- nor dividend-adjusted), and its corporate-action endpoints need a paid plan. The tool therefore fetches dividends and splits from yfinance (`auto_adjust=False`) and adjusts the closes locally. The yfinance fallback uses `auto_adjust=True` directly.
 
-Completeness guard: ThetaData posts a day's bar around 17:15 ET, an hour after the tool treats a close as posted (16:15 ET). If Yahoo has a session later than ThetaData's last bar, ThetaData's data is treated as incomplete and the run falls back to yfinance, so a run that evening never anchors one session early.
+Completeness guard: ThetaData posts a day's bar around 17:15 ET, an hour after the tool treats a close as posted (16:15 ET). If Yahoo has a session that ThetaData lacks, ThetaData's data is treated as incomplete and the run falls back to yfinance, so a run that evening never anchors one session early.
 
 The tool fetches each ticker's full history window in a single request, so a run makes **2 ThetaData requests** — well within the FREE plan's limits (EOD data only, 1 concurrent request, 20 requests per minute, history from 2023-06, at most 365 days per request).
 

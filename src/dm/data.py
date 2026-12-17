@@ -132,9 +132,9 @@ def total_return_closes(
     Each split divides every earlier close by its ratio. Each dividend then
     multiplies every close before its ex-date by P / (P + dividend), where P is
     the last split-adjusted close before the ex-date; a dividend with no
-    earlier bar has no effect. This is the `adjust=all` convention of the earlier provider;
-    Yahoo's 1 - dividend / P differs by about (dividend / P)^2, up to ~3 bps on
-    VXUS's December dividends.
+    earlier bar has no effect. Yahoo's `auto_adjust` uses 1 - dividend / P
+    instead, which differs by about (dividend / P)^2: up to ~3 bps on VXUS's
+    December dividends.
     """
     split_adjusted = [
         (day, close / math.prod(r for ex, r in splits if day < ex))
@@ -159,19 +159,19 @@ def _get_total_return_history_thetadata(
     """ThetaData closes adjusted to total return with Yahoo's corporate actions.
 
     Raises:
-        ValueError: if Yahoo has a session later than ThetaData's last bar.
-            ThetaData posts its EOD bar around 17:15 ET, an hour after the CLI
-            treats closes as posted; using its data before then would anchor
-            the signal one session early.
+        ValueError: if Yahoo has a session that ThetaData lacks. ThetaData
+            posts its EOD bar around 17:15 ET, an hour after the CLI treats
+            closes as posted; using its data before then would anchor the
+            signal one session early. A hole mid-range would likewise move a
+            window's base to an earlier close.
     """
     bars = _get_price_history_thetadata(symbol, start_date, end_date)
     actions = _get_corporate_actions_yfinance(symbol, start_date, end_date)
 
-    last_bar = bars[-1][0]
-    missing = [day for day in actions.sessions if day > last_bar]
+    missing = sorted(set(actions.sessions) - {day for day, _ in bars})
     if missing:
         raise ValueError(
-            f"ThetaData has no {symbol} bar for {missing[-1]} (latest is {last_bar})"
+            f"ThetaData has no {symbol} bar for {', '.join(map(str, missing))}"
         )
 
     return total_return_closes(bars, actions.dividends, actions.splits)
