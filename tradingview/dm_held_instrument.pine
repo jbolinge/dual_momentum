@@ -220,9 +220,14 @@ if not na(usScore) and not na(intlScore) and not na(rfScore)
     signal := winnerScore < rfScore ? 2 : usWins ? 0 : 1
 
 bool   switched  = not na(signal) and (na(signal[1]) or signal != signal[1])
-string usName    = syminfo.ticker(usSym)
-string intlName  = syminfo.ticker(intlSym)
-string bondName  = syminfo.ticker(bondSym)
+// Ticker without its exchange prefix ("AMEX:VOO" -> "VOO").
+tickerName(string symbol) =>
+    array<string> parts = str.split(symbol, ":")
+    parts.get(parts.size() - 1)
+
+string usName    = tickerName(usSym)
+string intlName  = tickerName(intlSym)
+string bondName  = tickerName(bondSym)
 string sigName   = signal == 0 ? usName  : signal == 1 ? intlName  : signal == 2 ? bondName  : "n/a"
 color  sigColor  = signal == 0 ? usColor : signal == 1 ? intlColor : signal == 2 ? bondColor : na
 
