@@ -16,7 +16,7 @@
 //     the latest close back to the close on or before the same calendar day
 //     N months earlier. On a month's final close the windows snap to the prior
 //     months' last calendar days.
-//   - Risk-free score = FRED DTB3 compounded in one-month steps over the same
+//   - Risk-free score = the 3-month Treasury yield (dm uses FRED DTB3) compounded in one-month steps over the same
 //     windows; each step earns the rate observed on or before its start / 12.
 //   - Higher equity score wins (tie -> US); hold bonds only when the winner's
 //     score is strictly below the risk-free score.
@@ -33,7 +33,8 @@ const float  W6       = 0.34
 string usSym   = input.symbol("AMEX:VOO",    "US equity")
 string intlSym = input.symbol("NASDAQ:VXUS", "International equity")
 string bondSym = input.symbol("NASDAQ:VGIT", "Bonds (risk-off)")
-string rfSym   = input.symbol("FRED:DTB3",   "Risk-free rate (annual %)")
+string rfSym   = input.symbol("TVC:US03MY",  "Risk-free rate (annual %)",
+     tooltip = "3-month US Treasury yield. dm uses FRED's DTB3 (discount basis), which runs roughly 0.1 point lower.")
 
 bool   confirmedOnly = input.bool(true, "Use completed daily closes only",
      tooltip = "On: the live, still-forming bar is ignored, as dm does before 4:15pm ET.")
