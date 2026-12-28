@@ -1,13 +1,13 @@
 //@version=6
-// Dual Momentum signal pane — a TradingView port of `dm`'s default (trailing) mode.
+// Dual Momentum — held instrument pane. A TradingView port of `dm`'s default
+// (trailing) mode.
 //
 // Setup: open a DAILY chart of SP:SPX and add this indicator. It lives in its
 // own pane below the price chart and draws the candles of whichever fund the
 // signal says to hold (VOO, VXUS or VGIT), coloured by fund.
 //
-// The "View" setting switches the pane to the three momentum-score lines (US,
-// international, risk-free). A script has one pane and one scale, so add the
-// indicator a second time and set its View to "Momentum scores" to see both.
+// Companion script: dm_momentum_scores.pine plots the three scores behind the
+// signal. The signal logic in the two files is identical — change both together.
 //
 // Method (see src/dm/signals.py):
 //   - Score = 33% / 33% / 34% weighted 1/3/6-month total return, measured from
@@ -18,7 +18,7 @@
 //     windows; each step earns the rate observed on or before its start / 12.
 //   - Higher equity score wins (tie -> US); hold bonds only when the winner's
 //     score is strictly below the risk-free score.
-indicator("Dual Momentum Signal (dm)", shorttitle = "DM", overlay = false, max_labels_count = 500)
+indicator("Dual Momentum: Held Instrument", shorttitle = "DM Held", overlay = false, max_labels_count = 500)
 
 const string TZ       = "America/New_York"
 const int    DAY_MS   = 86400000
@@ -33,21 +33,16 @@ string intlSym = input.symbol("NASDAQ:VXUS", "International equity")
 string bondSym = input.symbol("NASDAQ:VGIT", "Bonds (risk-off)")
 string rfSym   = input.symbol("FRED:DTB3",   "Risk-free rate (annual %)")
 
-string viewMode      = input.string("Held instrument", "View", options = ["Held instrument", "Momentum scores"],
-     tooltip = "Held instrument: candles of the fund the signal says to hold.\nMomentum scores: the weighted 1/3/6-month return of each equity fund and of T-bills as three lines; the signal flips where lines cross.\nAdd the indicator twice to see both panes.")
 string displayMode   = input.string("Price", "Sub-chart scale", options = ["Price", "Stitched"],
      tooltip = "Price: the held fund's actual prices (the scale jumps when the fund changes).\nStitched: each fund is rescaled to continue from the previous one, starting at 100.")
 bool   confirmedOnly = input.bool(true, "Use completed daily closes only",
      tooltip = "On: the live, still-forming bar is ignored, as dm does before 4:15pm ET.")
 bool   showLabels    = input.bool(true, "Label signal changes")
-bool   showTable     = input.bool(true, "Show score table")
 bool   shadeMain     = input.bool(true, "Shade the main (SPX) pane by signal")
 
 color usColor   = input.color(color.new(#2962ff, 0), "US colour")
 color intlColor = input.color(color.new(#ff9800, 0), "International colour")
 color bondColor = input.color(color.new(#26a69a, 0), "Bond colour")
-color rfColor   = input.color(color.new(#9e9e9e, 0), "Risk-free colour")
-bool  showScores = viewMode == "Momentum scores"
 
 if not timeframe.isdaily or timeframe.multiplier != 1
     runtime.error("Dual Momentum Signal needs a daily (1D) chart.")
@@ -250,49 +245,12 @@ if not na(c)
     lastStitched := c * scale
 
 color bodyColor = c >= o ? sigColor : color.new(sigColor, 55)
-float show = showScores ? na : 1.0
-plotcandle(o * scale * show, h * scale * show, l * scale * show, c * scale * show, "Held instrument",
+plotcandle(o * scale, h * scale, l * scale, c * scale, "Held instrument",
      color = bodyColor, wickcolor = sigColor, bordercolor = sigColor)
 
 bgcolor(color.new(sigColor, 92), title = "Signal shading")
 bgcolor(shadeMain ? color.new(sigColor, 92) : na, title = "Signal shading (main pane)", force_overlay = true)
 
 if showLabels and switched
-    float labelY = showScores ? math.max(usScore, intlScore, rfScore) * 100 : h * scale
-    label.new(bar_index, labelY, sigName, style = label.style_label_down,
+    label.new(bar_index, h * scale, sigName, style = label.style_label_down,
          color = sigColor, textcolor = color.white, size = size.small)
-
-// Momentum scores view: three lines, in percent. The held fund is the top
-// equity line, or bonds whenever both equity lines sit below the risk-free line.
-plot(showScores ? usScore   * 100 : na, "US score %",        color = usColor,   linewidth = 2)
-plot(showScores ? intlScore * 100 : na, "Intl score %",      color = intlColor, linewidth = 2)
-plot(showScores ? rfScore   * 100 : na, "Risk-free score %", color = rfColor,   linewidth = 2)
-plot(showScores ? 0 : na, "Zero", color = color.new(chart.fg_color, 70), style = plot.style_line)
-
-// ───────────────────────── Table ─────────────────────────
-pct(float x) =>
-    na(x) ? "n/a" : str.tostring(x * 100, "0.00") + "%"
-
-var table info = table.new(position.top_right, 5, 5, border_width = 1,
-     bgcolor = color.new(chart.bg_color, 10), border_color = color.new(chart.fg_color, 80))
-
-fillRow(int row, string name, float r1, float r3, float r6, float score, color txt) =>
-    table.cell(info, 0, row, name,       text_color = txt, text_halign = text.align_left, text_size = size.small)
-    table.cell(info, 1, row, pct(r1),    text_color = txt, text_size = size.small)
-    table.cell(info, 2, row, pct(r3),    text_color = txt, text_size = size.small)
-    table.cell(info, 3, row, pct(r6),    text_color = txt, text_size = size.small)
-    table.cell(info, 4, row, pct(score), text_color = txt, text_size = size.small)
-
-if showTable and barstate.islast
-    string asOf = na(anchorT) ? "n/a" : str.format_time(anchorT, "yyyy-MM-dd", TZ)
-    table.cell(info, 0, 0, "HOLD " + sigName + "  (as of " + asOf + ")",
-         text_color = color.white, bgcolor = sigColor, text_size = size.normal)
-    table.merge_cells(info, 0, 0, 4, 0)
-    table.cell(info, 0, 1, "",      text_size = size.small)
-    table.cell(info, 1, 1, "1m",    text_color = chart.fg_color, text_size = size.small)
-    table.cell(info, 2, 1, "3m",    text_color = chart.fg_color, text_size = size.small)
-    table.cell(info, 3, 1, "6m",    text_color = chart.fg_color, text_size = size.small)
-    table.cell(info, 4, 1, "Score", text_color = chart.fg_color, text_size = size.small)
-    fillRow(2, usName,   usR1,   usR3,   usR6,   usScore,   usColor)
-    fillRow(3, intlName, intlR1, intlR3, intlR6, intlScore, intlColor)
-    fillRow(4, "T-bill", rfR1,   rfR3,   rfR6,   rfScore,   chart.fg_color)
