@@ -1,0 +1,286 @@
+//@version=6
+// Dual Momentum signal pane — a TradingView port of `dm`'s default (trailing) mode.
+//
+// Setup: open a DAILY chart of SP:SPX and add this indicator. It lives in its
+// own pane below the price chart and draws the candles of whichever fund the
+// signal says to hold (VOO, VXUS or VGIT), coloured by fund.
+//
+// Method (see src/dm/signals.py):
+//   - Score = 33% / 33% / 34% weighted 1/3/6-month total return, measured from
+//     the latest close back to the close on or before the same calendar day
+//     N months earlier. On a month's final close the windows snap to the prior
+//     months' last calendar days.
+//   - Risk-free score = FRED DTB3 compounded in one-month steps over the same
+//     windows; each step earns the rate observed on or before its start / 12.
+//   - Higher equity score wins (tie -> US); hold bonds only when the winner's
+//     score is strictly below the risk-free score.
+indicator("Dual Momentum Signal (dm)", shorttitle = "DM", overlay = false, max_labels_count = 500)
+
+const string TZ       = "America/New_York"
+const int    DAY_MS   = 86400000
+const int    STALE_MS = 10 * DAY_MS
+const float  W1       = 0.33
+const float  W3       = 0.33
+const float  W6       = 0.34
+
+// ───────────────────────── Inputs ─────────────────────────
+string usSym   = input.symbol("AMEX:VOO",    "US equity")
+string intlSym = input.symbol("NASDAQ:VXUS", "International equity")
+string bondSym = input.symbol("NASDAQ:VGIT", "Bonds (risk-off)")
+string rfSym   = input.symbol("FRED:DTB3",   "Risk-free rate (annual %)")
+
+string displayMode   = input.string("Price", "Sub-chart scale", options = ["Price", "Stitched"],
+     tooltip = "Price: the held fund's actual prices (the scale jumps when the fund changes).\nStitched: each fund is rescaled to continue from the previous one, starting at 100.")
+bool   confirmedOnly = input.bool(true, "Use completed daily closes only",
+     tooltip = "On: the live, still-forming bar is ignored, as dm does before 4:15pm ET.")
+bool   showLabels    = input.bool(true, "Label signal changes")
+bool   showTable     = input.bool(true, "Show score table")
+bool   shadeMain     = input.bool(true, "Shade the main (SPX) pane by signal")
+
+color usColor   = input.color(color.new(#2962ff, 0), "US colour")
+color intlColor = input.color(color.new(#ff9800, 0), "International colour")
+color bondColor = input.color(color.new(#26a69a, 0), "Bond colour")
+
+if not timeframe.isdaily or timeframe.multiplier != 1
+    runtime.error("Dual Momentum Signal needs a daily (1D) chart.")
+
+// ───────────────────────── Data ─────────────────────────
+// Momentum uses dividend-adjusted (total return) closes.
+string usAdj   = ticker.modify(usSym,   session.regular, adjustment.dividends)
+string intlAdj = ticker.modify(intlSym, session.regular, adjustment.dividends)
+
+[usT,   usAdjC]   = request.security(usAdj,   "D", [time, close])
+[intlT, intlAdjC] = request.security(intlAdj, "D", [time, close])
+float rfRate      = request.security(rfSym,   "D", close)
+
+// Unadjusted prices for the sub-chart.
+[usO,   usH,   usL,   usC]   = request.security(usSym,   "D", [open, high, low, close])
+[intlO, intlH, intlL, intlC] = request.security(intlSym, "D", [open, high, low, close])
+[bondO, bondH, bondL, bondC] = request.security(bondSym, "D", [open, high, low, close])
+float usPrevC   = usC[1]
+float intlPrevC = intlC[1]
+float bondPrevC = bondC[1]
+
+// ───────────────────────── History stores ─────────────────────────
+var array<int>   usTimes   = array.new<int>()
+var array<float> usVals    = array.new<float>()
+var array<int>   intlTimes = array.new<int>()
+var array<float> intlVals  = array.new<float>()
+var array<int>   rfTimes   = array.new<int>()
+var array<float> rfVals    = array.new<float>()
+
+record(array<int> ts, array<float> vs, int t, float v) =>
+    if not na(t) and not na(v)
+        if ts.size() > 0 and ts.last() == t
+            vs.set(vs.size() - 1, v)
+        else if ts.size() == 0 or t > ts.last()
+            ts.push(t)
+            vs.push(v)
+
+// Latest stored value at or before `target`; na when none exists or when it
+// is more than `maxAge` older than `target` (na maxAge = no limit).
+valueOnOrBefore(array<int> ts, array<float> vs, int target, int maxAge) =>
+    int lo  = 0
+    int hi  = ts.size() - 1
+    int idx = -1
+    while lo <= hi
+        int mid = int(math.floor((lo + hi) / 2))
+        if ts.get(mid) <= target
+            idx := mid
+            lo  := mid + 1
+        else
+            hi  := mid - 1
+    float result = na
+    if idx >= 0 and not na(target)
+        if na(maxAge) or target - ts.get(idx) <= maxAge
+            result := vs.get(idx)
+    result
+
+if barstate.isconfirmed or not confirmedOnly
+    record(usTimes,   usVals,   usT,   usAdjC)
+    record(intlTimes, intlVals, intlT, intlAdjC)
+    record(rfTimes,   rfVals,   time,  rfRate)
+
+// ───────────────────────── Calendar helpers ─────────────────────────
+idiv(int a, int b) =>
+    int(math.floor(a / b))
+
+daysInMonth(int y, int m) =>
+    bool leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+    m == 2 ? (leap ? 29 : 28) : (m == 4 or m == 6 or m == 9 or m == 11) ? 30 : 31
+
+// Good Friday's [month, day] (Easter by the anonymous Gregorian algorithm, minus two days).
+goodFriday(int y) =>
+    int a  = y % 19
+    int b  = idiv(y, 100)
+    int c  = y % 100
+    int d  = idiv(b, 4)
+    int e  = b % 4
+    int f  = idiv(b + 8, 25)
+    int g  = idiv(b - f + 1, 3)
+    int h  = (19 * a + b - d - g + 15) % 30
+    int i  = idiv(c, 4)
+    int k  = c % 4
+    int l  = (32 + 2 * e + 2 * i - h - k) % 7
+    int mm = idiv(a + 11 * h + 22 * l, 451)
+    int em = idiv(h + l - 7 * mm + 114, 31)
+    int ed = (h + l - 7 * mm + 114) % 31 + 1
+    int gm = ed > 2 ? em : 3
+    int gd = ed > 2 ? ed - 2 : 29 + ed
+    [gm, gd]
+
+// Weekday that is not Good Friday or Memorial Day — the only NYSE holidays
+// that can fall in a month's final days.
+isTradingWeekday(int t) =>
+    int  dow = dayofweek(t, TZ)
+    int  mo  = month(t, TZ)
+    int  dy  = dayofmonth(t, TZ)
+    [gm, gd] = goodFriday(year(t, TZ))
+    bool weekend    = dow == dayofweek.saturday or dow == dayofweek.sunday
+    bool isGoodFri  = mo == gm and dy == gd
+    bool isMemorial = mo == 5 and dow == dayofweek.monday and dy + 7 > 31
+    not (weekend or isGoodFri or isMemorial)
+
+// True when no trading day remains in the month after the given date.
+isMonthFinalClose(int y, int m, int d) =>
+    int  noon  = timestamp(TZ, y, m, d, 12, 0, 0)
+    bool final = true
+    for offset = 1 to 6
+        int t = noon + offset * DAY_MS
+        if month(t, TZ) == m and isTradingWeekday(t)
+            final := false
+    final
+
+// ───────────────────────── Signal ─────────────────────────
+bool  haveData = usTimes.size() > 0 and intlTimes.size() > 0
+int   anchorT  = haveData ? math.min(usTimes.last(), intlTimes.last()) : na
+int   aY       = year(anchorT, TZ)
+int   aM       = month(anchorT, TZ)
+int   aD       = dayofmonth(anchorT, TZ)
+bool  monthEnd = haveData ? isMonthFinalClose(aY, aM, aD) : false
+int   anchorEnd = timestamp(TZ, aY, aM, aD, 23, 59, 59)
+
+// End of the calendar day `lag` months before the anchor.
+stepTarget(int lag) =>
+    int total = aY * 12 + (aM - 1) - lag
+    int ty    = idiv(total, 12)
+    int tm    = total % 12 + 1
+    int last  = daysInMonth(ty, tm)
+    int td    = monthEnd ? last : math.min(aD, last)
+    timestamp(TZ, ty, tm, td, 23, 59, 59)
+
+windowReturns(array<int> ts, array<float> vs) =>
+    float last = valueOnOrBefore(ts, vs, anchorEnd, STALE_MS)
+    float r1   = last / valueOnOrBefore(ts, vs, stepTarget(1), STALE_MS) - 1
+    float r3   = last / valueOnOrBefore(ts, vs, stepTarget(3), STALE_MS) - 1
+    float r6   = last / valueOnOrBefore(ts, vs, stepTarget(6), STALE_MS) - 1
+    [r1, r3, r6]
+
+float usR1   = na
+float usR3   = na
+float usR6   = na
+float intlR1 = na
+float intlR3 = na
+float intlR6 = na
+float rfR1   = na
+float rfR3   = na
+float rfR6   = na
+
+if haveData
+    [a1, a3, a6] = windowReturns(usTimes, usVals)
+    [b1, b3, b6] = windowReturns(intlTimes, intlVals)
+    usR1   := a1
+    usR3   := a3
+    usR6   := a6
+    intlR1 := b1
+    intlR3 := b3
+    intlR6 := b6
+    float growth = 1.0
+    for lag = 1 to 6
+        growth *= 1 + valueOnOrBefore(rfTimes, rfVals, stepTarget(lag), na) / 100 / 12
+        if lag == 1
+            rfR1 := growth - 1
+        if lag == 3
+            rfR3 := growth - 1
+        if lag == 6
+            rfR6 := growth - 1
+
+float usScore   = W1 * usR1   + W3 * usR3   + W6 * usR6
+float intlScore = W1 * intlR1 + W3 * intlR3 + W6 * intlR6
+float rfScore   = W1 * rfR1   + W3 * rfR3   + W6 * rfR6
+
+// 0 = US, 1 = International, 2 = Bonds
+int signal = na
+if not na(usScore) and not na(intlScore) and not na(rfScore)
+    bool  usWins      = usScore >= intlScore
+    float winnerScore = usWins ? usScore : intlScore
+    signal := winnerScore < rfScore ? 2 : usWins ? 0 : 1
+
+bool   switched  = not na(signal) and (na(signal[1]) or signal != signal[1])
+string usName    = syminfo.ticker(usSym)
+string intlName  = syminfo.ticker(intlSym)
+string bondName  = syminfo.ticker(bondSym)
+string sigName   = signal == 0 ? usName  : signal == 1 ? intlName  : signal == 2 ? bondName  : "n/a"
+color  sigColor  = signal == 0 ? usColor : signal == 1 ? intlColor : signal == 2 ? bondColor : na
+
+// ───────────────────────── Sub-chart ─────────────────────────
+float o     = signal == 0 ? usO     : signal == 1 ? intlO     : signal == 2 ? bondO     : na
+float h     = signal == 0 ? usH     : signal == 1 ? intlH     : signal == 2 ? bondH     : na
+float l     = signal == 0 ? usL     : signal == 1 ? intlL     : signal == 2 ? bondL     : na
+float c     = signal == 0 ? usC     : signal == 1 ? intlC     : signal == 2 ? bondC     : na
+float prevC = signal == 0 ? usPrevC : signal == 1 ? intlPrevC : signal == 2 ? bondPrevC : na
+
+var float scale        = na
+var float lastStitched = na
+if not na(c)
+    if displayMode == "Price"
+        scale := 1.0
+    else if na(scale) or na(lastStitched)
+        scale := 100.0 / c
+    else if switched
+        scale := lastStitched / nz(prevC, o)
+    lastStitched := c * scale
+
+color bodyColor = c >= o ? sigColor : color.new(sigColor, 55)
+plotcandle(o * scale, h * scale, l * scale, c * scale, "Held instrument",
+     color = bodyColor, wickcolor = sigColor, bordercolor = sigColor)
+
+bgcolor(color.new(sigColor, 92), title = "Signal shading")
+bgcolor(shadeMain ? color.new(sigColor, 92) : na, title = "Signal shading (main pane)", force_overlay = true)
+
+if showLabels and switched
+    label.new(bar_index, h * scale, sigName, style = label.style_label_down,
+         color = sigColor, textcolor = color.white, size = size.small)
+
+// Scores for the Data Window.
+plot(usScore   * 100, "US score %",        display = display.data_window)
+plot(intlScore * 100, "Intl score %",      display = display.data_window)
+plot(rfScore   * 100, "Risk-free score %", display = display.data_window)
+
+// ───────────────────────── Table ─────────────────────────
+pct(float x) =>
+    na(x) ? "n/a" : str.tostring(x * 100, "0.00") + "%"
+
+var table info = table.new(position.top_right, 5, 5, border_width = 1,
+     bgcolor = color.new(chart.bg_color, 10), border_color = color.new(chart.fg_color, 80))
+
+fillRow(int row, string name, float r1, float r3, float r6, float score, color txt) =>
+    table.cell(info, 0, row, name,       text_color = txt, text_halign = text.align_left, text_size = size.small)
+    table.cell(info, 1, row, pct(r1),    text_color = txt, text_size = size.small)
+    table.cell(info, 2, row, pct(r3),    text_color = txt, text_size = size.small)
+    table.cell(info, 3, row, pct(r6),    text_color = txt, text_size = size.small)
+    table.cell(info, 4, row, pct(score), text_color = txt, text_size = size.small)
+
+if showTable and barstate.islast
+    string asOf = na(anchorT) ? "n/a" : str.format_time(anchorT, "yyyy-MM-dd", TZ)
+    table.cell(info, 0, 0, "HOLD " + sigName + "  (as of " + asOf + ")",
+         text_color = color.white, bgcolor = sigColor, text_size = size.normal)
+    table.merge_cells(info, 0, 0, 4, 0)
+    table.cell(info, 0, 1, "",      text_size = size.small)
+    table.cell(info, 1, 1, "1m",    text_color = chart.fg_color, text_size = size.small)
+    table.cell(info, 2, 1, "3m",    text_color = chart.fg_color, text_size = size.small)
+    table.cell(info, 3, 1, "6m",    text_color = chart.fg_color, text_size = size.small)
+    table.cell(info, 4, 1, "Score", text_color = chart.fg_color, text_size = size.small)
+    fillRow(2, usName,   usR1,   usR3,   usR6,   usScore,   usColor)
+    fillRow(3, intlName, intlR1, intlR3, intlR6, intlScore, intlColor)
+    fillRow(4, "T-bill", rfR1,   rfR3,   rfR6,   rfScore,   chart.fg_color)
