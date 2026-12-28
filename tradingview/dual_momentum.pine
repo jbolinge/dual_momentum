@@ -5,6 +5,10 @@
 // own pane below the price chart and draws the candles of whichever fund the
 // signal says to hold (VOO, VXUS or VGIT), coloured by fund.
 //
+// The "View" setting switches the pane to the three momentum-score lines (US,
+// international, risk-free). A script has one pane and one scale, so add the
+// indicator a second time and set its View to "Momentum scores" to see both.
+//
 // Method (see src/dm/signals.py):
 //   - Score = 33% / 33% / 34% weighted 1/3/6-month total return, measured from
 //     the latest close back to the close on or before the same calendar day
@@ -29,6 +33,8 @@ string intlSym = input.symbol("NASDAQ:VXUS", "International equity")
 string bondSym = input.symbol("NASDAQ:VGIT", "Bonds (risk-off)")
 string rfSym   = input.symbol("FRED:DTB3",   "Risk-free rate (annual %)")
 
+string viewMode      = input.string("Held instrument", "View", options = ["Held instrument", "Momentum scores"],
+     tooltip = "Held instrument: candles of the fund the signal says to hold.\nMomentum scores: the weighted 1/3/6-month return of each equity fund and of T-bills as three lines; the signal flips where lines cross.\nAdd the indicator twice to see both panes.")
 string displayMode   = input.string("Price", "Sub-chart scale", options = ["Price", "Stitched"],
      tooltip = "Price: the held fund's actual prices (the scale jumps when the fund changes).\nStitched: each fund is rescaled to continue from the previous one, starting at 100.")
 bool   confirmedOnly = input.bool(true, "Use completed daily closes only",
@@ -40,6 +46,8 @@ bool   shadeMain     = input.bool(true, "Shade the main (SPX) pane by signal")
 color usColor   = input.color(color.new(#2962ff, 0), "US colour")
 color intlColor = input.color(color.new(#ff9800, 0), "International colour")
 color bondColor = input.color(color.new(#26a69a, 0), "Bond colour")
+color rfColor   = input.color(color.new(#9e9e9e, 0), "Risk-free colour")
+bool  showScores = viewMode == "Momentum scores"
 
 if not timeframe.isdaily or timeframe.multiplier != 1
     runtime.error("Dual Momentum Signal needs a daily (1D) chart.")
@@ -242,20 +250,24 @@ if not na(c)
     lastStitched := c * scale
 
 color bodyColor = c >= o ? sigColor : color.new(sigColor, 55)
-plotcandle(o * scale, h * scale, l * scale, c * scale, "Held instrument",
+float show = showScores ? na : 1.0
+plotcandle(o * scale * show, h * scale * show, l * scale * show, c * scale * show, "Held instrument",
      color = bodyColor, wickcolor = sigColor, bordercolor = sigColor)
 
 bgcolor(color.new(sigColor, 92), title = "Signal shading")
 bgcolor(shadeMain ? color.new(sigColor, 92) : na, title = "Signal shading (main pane)", force_overlay = true)
 
 if showLabels and switched
-    label.new(bar_index, h * scale, sigName, style = label.style_label_down,
+    float labelY = showScores ? math.max(usScore, intlScore, rfScore) * 100 : h * scale
+    label.new(bar_index, labelY, sigName, style = label.style_label_down,
          color = sigColor, textcolor = color.white, size = size.small)
 
-// Scores for the Data Window.
-plot(usScore   * 100, "US score %",        display = display.data_window)
-plot(intlScore * 100, "Intl score %",      display = display.data_window)
-plot(rfScore   * 100, "Risk-free score %", display = display.data_window)
+// Momentum scores view: three lines, in percent. The held fund is the top
+// equity line, or bonds whenever both equity lines sit below the risk-free line.
+plot(showScores ? usScore   * 100 : na, "US score %",        color = usColor,   linewidth = 2)
+plot(showScores ? intlScore * 100 : na, "Intl score %",      color = intlColor, linewidth = 2)
+plot(showScores ? rfScore   * 100 : na, "Risk-free score %", color = rfColor,   linewidth = 2)
+plot(showScores ? 0 : na, "Zero", color = color.new(chart.fg_color, 70), style = plot.style_line)
 
 // ───────────────────────── Table ─────────────────────────
 pct(float x) =>
