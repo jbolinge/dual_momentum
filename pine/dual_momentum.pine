@@ -1,0 +1,268 @@
+//@version=6
+// Dual Momentum for TDCharts - the Pine port of the `dm` CLI (Portfolio Visualizer's
+// Dual Momentum Model).
+//
+//   score  = 33% * 1-month + 33% * 3-month + 34% * 6-month total return
+//   signal = the higher-scoring equity fund (a tie prefers the US fund), unless its score
+//            is strictly below the T-bill score - then the bond fund.
+//
+// Every bar is scored the way `dm` scores its run date: windows end at that day's close and
+// start on the same calendar day N months earlier (clamped to shorter months; the base is
+// the last close on or before that date). On a month's final close the windows snap to the
+// prior months' last calendar days, which is PV's month-end convention.
+//
+// Data: equity closes are dividend-adjusted by TDCharts (Theta closes, Yahoo dividends).
+// The risk-free rate must be an ANNUAL yield in percent:
+//   ^IRX       13-week T-bill yield from Yahoo Finance (default)
+//   FRED:DTB3  the exact series `dm` uses, from FRED's public CSV
+indicator("Dual Momentum (VOO / VXUS / VGIT)", shorttitle = "DualMom", overlay = false, precision = 2, max_bars_back = 500)
+
+// ───────────────────────────── Inputs ─────────────────────────────
+string GRP_SYM = "Instruments"
+string usSym   = input.string("VOO",  "US equity",            group = GRP_SYM)
+string intlSym = input.string("VXUS", "International equity", group = GRP_SYM)
+string bondSym = input.string("VGIT", "Bond fund (name only - held when equities lose to cash)", group = GRP_SYM)
+string rateSym = input.string("^IRX", "Risk-free rate (annual %)", options = ["^IRX", "FRED:DTB3"], group = GRP_SYM)
+
+string GRP_SIG = "Signal"
+string MODE_TRAIL = "Trailing (dm default)"
+string MODE_MEND  = "Month-end (PV, dm --month-end)"
+string mode = input.string(MODE_TRAIL, "Mode", options = [MODE_TRAIL, MODE_MEND], group = GRP_SIG, tooltip = "Trailing: every bar is scored on windows ending at that close.\nMonth-end: scores are taken at each month's final close and held through the next month.")
+float w1 = input.float(33.0, "Weight 1-month %", minval = 0, group = GRP_SIG)
+float w3 = input.float(33.0, "Weight 3-month %", minval = 0, group = GRP_SIG)
+float w6 = input.float(34.0, "Weight 6-month %", minval = 0, group = GRP_SIG)
+
+string GRP_VIS = "Display"
+color usColor   = input.color(#2962FF, "US",           group = GRP_VIS, inline = "c")
+color intlColor = input.color(#FF9800, "Intl",         group = GRP_VIS, inline = "c")
+color cashColor = input.color(#9E9E9E, "Cash / bonds", group = GRP_VIS, inline = "c")
+bool showBg    = input.bool(true, "Shade the pane with the instrument to hold", group = GRP_VIS)
+bool showMarks = input.bool(true, "Mark signal changes",                        group = GRP_VIS)
+bool showTable = input.bool(true, "Summary table",                              group = GRP_VIS)
+
+// ───────────────────────────── Calendar ─────────────────────────────
+string TZ      = "America/New_York"
+int    DAY_MS  = 86400000
+// dm rejects a base close more than 10 days before its window start. Bases are stamped
+// during their day and targets at its end, so allow the better part of an 11th day.
+int    STALE_MS = 10 * DAY_MS + 20 * 3600000
+
+f_daysInMonth(int y, int m) =>
+    bool leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+    m == 2 ? (leap ? 29 : 28) : (m == 4 or m == 6 or m == 9 or m == 11) ? 30 : 31
+
+// Noon in New York on Good Friday of year y (anonymous Gregorian Easter, minus two days).
+f_goodFriday(int y) =>
+    int a = y % 19
+    int b = int(y / 100)
+    int c = y % 100
+    int d = int(b / 4)
+    int e = b % 4
+    int f = int((b + 8) / 25)
+    int g = int((b - f + 1) / 3)
+    int h = (19 * a + b - d - g + 15) % 30
+    int i = int(c / 4)
+    int k = c % 4
+    int l = (32 + 2 * e + 2 * i - h - k) % 7
+    int n = int((a + 11 * h + 22 * l) / 451)
+    int em = int((h + l - 7 * n + 114) / 31)
+    int ed = (h + l - 7 * n + 114) % 31 + 1
+    timestamp(TZ, y, em, ed, 12, 0, 0) - 2 * DAY_MS
+
+// A weekday that is neither Good Friday nor Memorial Day - the only NYSE holidays that can
+// fall among a month's last days.
+f_isTradingWeekday(int y, int m, int d) =>
+    int t  = timestamp(TZ, y, m, d, 12, 0, 0)
+    int wd = dayofweek(t, TZ)
+    bool weekend    = wd == dayofweek.saturday or wd == dayofweek.sunday
+    bool goodFriday = math.abs(t - f_goodFriday(y)) < DAY_MS / 4
+    bool memorial   = m == 5 and wd == dayofweek.monday and d + 7 > 31
+    not (weekend or goodFriday or memorial)
+
+// True when no trading day is left in the month after day d: d holds the month's final close.
+f_isMonthEnd(int y, int m, int d) =>
+    int  last = f_daysInMonth(y, m)
+    bool more = false
+    if d < last
+        for k = d + 1 to last
+            if f_isTradingWeekday(y, m, k)
+                more := true
+                break
+    not more
+
+// End of the calendar day `lag` months before y-m-d: the same day of the month, clamped to
+// shorter months, or the month's last day when the anchor is a month-end close.
+f_windowStart(int y, int m, int d, int lag, bool monthEnd) =>
+    int idx  = y * 12 + (m - 1) - lag
+    int ty   = int(idx / 12)
+    int tm   = idx % 12 + 1
+    int last = f_daysInMonth(ty, tm)
+    timestamp(TZ, ty, tm, monthEnd ? last : math.min(d, last), 23, 59, 59)
+
+// Value of the last observation stamped at or before `target`; na if there is none.
+f_asOf(array<int> stamps, array<float> values, int target, int maxAge) =>
+    float found = na
+    if stamps.size() > 0
+        int i = stamps.binary_search_leftmost(target)
+        // Guard both conventions for "nothing at or before the target".
+        if i >= 0 and i < stamps.size()
+            int at = stamps.get(i)
+            if at <= target and (maxAge <= 0 or target - at <= maxAge)
+                found := values.get(i)
+    found
+
+// ───────────────────────────── Equity leg ─────────────────────────────
+// Runs on the fund's own daily bars: 1/3/6-month total returns to this bar's close.
+f_momentum() =>
+    var array<int>   stamps = array.new<int>()
+    var array<float> closes = array.new<float>()
+    if not na(close)
+        if stamps.size() > 0 and stamps.last() == time
+            closes.set(closes.size() - 1, close)
+        else
+            stamps.push(time)
+            closes.push(close)
+    int  y  = year(time, TZ)
+    int  m  = month(time, TZ)
+    int  d  = dayofmonth(time, TZ)
+    bool me = f_isMonthEnd(y, m, d)
+    float r1 = close / f_asOf(stamps, closes, f_windowStart(y, m, d, 1, me), STALE_MS) - 1
+    float r3 = close / f_asOf(stamps, closes, f_windowStart(y, m, d, 3, me), STALE_MS) - 1
+    float r6 = close / f_asOf(stamps, closes, f_windowStart(y, m, d, 6, me), STALE_MS) - 1
+    [time, r1, r3, r6]
+
+string usTicker   = ticker.modify(usSym,   adjustment = adjustment.dividends)
+string intlTicker = ticker.modify(intlSym, adjustment = adjustment.dividends)
+
+[usTime,   us1,   us3,   us6]   = request.security(usTicker,   "D", f_momentum())
+[intlTime, intl1, intl3, intl6] = request.security(intlTicker, "D", f_momentum())
+// The last three observations, so that one published on a day without a chart bar (the bond
+// market is open on some stock-market holidays) is not lost.
+[rateT0, rate0, rateT1, rate1, rateT2, rate2] = request.security(rateSym, "D", [time, close, time[1], close[1], time[2], close[2]])
+
+// ───────────────────────────── Risk-free leg ─────────────────────────────
+// The window is split into one-month steps that match the equity windows. Each step earns
+// the annual rate observed on or before its start date, divided by 12; windows compound.
+var array<int>   rateStamps = array.new<int>()
+var array<float> rateValues = array.new<float>()
+
+f_record(array<int> stamps, array<float> values, int stamp, float value) =>
+    if not na(stamp) and not na(value)
+        if stamps.size() == 0 or stamp > stamps.last()
+            stamps.push(stamp)
+            values.push(value)
+        else if stamp == stamps.last()
+            values.set(values.size() - 1, value)
+
+f_record(rateStamps, rateValues, rateT2, rate2)
+f_record(rateStamps, rateValues, rateT1, rate1)
+f_record(rateStamps, rateValues, rateT0, rate0)
+
+// Both funds must be priced on the same day (dm anchors on the earlier of the two).
+bool aligned = not na(usTime) and usTime == intlTime
+int  ay = year(usTime, TZ)
+int  am = month(usTime, TZ)
+int  ad = dayofmonth(usTime, TZ)
+bool anchorIsMonthEnd = aligned and f_isMonthEnd(ay, am, ad)
+
+float rf1 = na
+float rf3 = na
+float rf6 = na
+if aligned
+    float growth = 1.0
+    for lag = 1 to 6
+        growth *= 1 + f_asOf(rateStamps, rateValues, f_windowStart(ay, am, ad, lag, anchorIsMonthEnd), 0) / 100 / 12
+        if lag == 1
+            rf1 := growth - 1
+        if lag == 3
+            rf3 := growth - 1
+        if lag == 6
+            rf6 := growth - 1
+
+// ───────────────────────────── Scores and decision ─────────────────────────────
+f_score(float r1, float r3, float r6) =>
+    (w1 * r1 + w3 * r3 + w6 * r6) / 100
+
+float usNow   = aligned ? f_score(us1, us3, us6) * 100       : na
+float intlNow = aligned ? f_score(intl1, intl3, intl6) * 100 : na
+float cashNow = f_score(rf1, rf3, rf6) * 100
+bool  ready   = not (na(usNow) or na(intlNow) or na(cashNow))
+
+// Month-end mode latches everything measured at each month's final close.
+// Slots: 0-2 US 1/3/6M, 3-5 Intl, 6-8 T-bill, 9-11 the three scores.
+bool monthEndMode = mode == MODE_MEND
+array<float> nowVals = array.from(us1, us3, us6, intl1, intl3, intl6, rf1, rf3, rf6, usNow, intlNow, cashNow)
+var array<float> heldVals = array.new<float>(12, na)
+var int  heldTime = na
+if ready and anchorIsMonthEnd
+    heldVals := nowVals.copy()
+    heldTime := usTime
+
+array<float> vals = monthEndMode ? heldVals : nowVals
+int   asOfTime  = monthEndMode ? heldTime : usTime
+float usScore   = vals.get(9)
+float intlScore = vals.get(10)
+float cashScore = vals.get(11)
+
+int HOLD_BOND = 0
+int HOLD_US   = 1
+int HOLD_INTL = 2
+bool  scored   = not (na(usScore) or na(intlScore) or na(cashScore))
+bool  usWins   = usScore >= intlScore
+float winScore = usWins ? usScore : intlScore
+int   hold     = not scored ? na : winScore < cashScore ? HOLD_BOND : usWins ? HOLD_US : HOLD_INTL
+
+var int lastHold = na
+bool changed = not na(hold) and not na(lastHold) and hold != lastHold
+if not na(hold) and barstate.isconfirmed
+    lastHold := hold
+
+color  holdColor = na(hold) ? na : hold == HOLD_US ? usColor : hold == HOLD_INTL ? intlColor : cashColor
+string holdName  = na(hold) ? "n/a" : hold == HOLD_US ? usSym : hold == HOLD_INTL ? intlSym : bondSym
+
+// ───────────────────────────── Plots ─────────────────────────────
+hline(0, "Zero", color = color.new(color.gray, 60), linestyle = hline.style_dotted)
+plot(usScore,   "US score %",   color = usColor,   linewidth = 1)
+plot(intlScore, "Intl score %", color = intlColor, linewidth = 1)
+plot(cashScore, "Cash score %", color = cashColor, linewidth = 1, style = plot.style_stepline)
+// The score of the instrument to hold, drawn thick in its colour on top of its own line.
+float heldScore = na(hold) ? na : hold == HOLD_US ? usScore : hold == HOLD_INTL ? intlScore : cashScore
+plot(heldScore, "Held instrument", color = holdColor, linewidth = 3)
+
+bgcolor(showBg and not na(hold) ? color.new(holdColor, 86) : na, title = "Hold")
+
+plotshape(showMarks and changed and hold == HOLD_US,   "Switch to US",   shape.labelup,   location.bottom, usColor,   text = "US",   textcolor = color.white, size = size.small)
+plotshape(showMarks and changed and hold == HOLD_INTL, "Switch to Intl", shape.labelup,   location.bottom, intlColor, text = "INTL", textcolor = color.white, size = size.small)
+plotshape(showMarks and changed and hold == HOLD_BOND, "Switch to bonds", shape.labeldown, location.top,    cashColor, text = "BOND", textcolor = color.white, size = size.small)
+
+// ───────────────────────────── Summary table ─────────────────────────────
+f_pct(float v) =>
+    na(v) ? "n/a" : str.tostring(v, "0.00") + "%"
+
+f_row(table t, int row, string name, color c, float r1, float r3, float r6, float score, bool held) =>
+    color bg = held ? color.new(c, 70) : na
+    t.cell(0, row, name,             text_color = c,           bgcolor = bg, text_halign = text.align_left)
+    t.cell(1, row, f_pct(r1 * 100),  text_color = chart.fg_color, bgcolor = bg, text_halign = text.align_right)
+    t.cell(2, row, f_pct(r3 * 100),  text_color = chart.fg_color, bgcolor = bg, text_halign = text.align_right)
+    t.cell(3, row, f_pct(r6 * 100),  text_color = chart.fg_color, bgcolor = bg, text_halign = text.align_right)
+    t.cell(4, row, f_pct(score),     text_color = chart.fg_color, bgcolor = bg, text_halign = text.align_right)
+
+if showTable and barstate.islast
+    var table summary = table.new(position.top_right, 5, 5, border_width = 1)
+    summary.cell(0, 0, "HOLD " + holdName, text_color = color.white, bgcolor = na(hold) ? color.gray : holdColor, text_halign = text.align_left)
+    summary.cell(1, 0, "1M",    text_color = chart.fg_color)
+    summary.cell(2, 0, "3M",    text_color = chart.fg_color)
+    summary.cell(3, 0, "6M",    text_color = chart.fg_color)
+    summary.cell(4, 0, "Score", text_color = chart.fg_color)
+    f_row(summary, 1, usSym,    usColor,   vals.get(0), vals.get(1), vals.get(2), usScore,   hold == HOLD_US)
+    f_row(summary, 2, intlSym,  intlColor, vals.get(3), vals.get(4), vals.get(5), intlScore, hold == HOLD_INTL)
+    f_row(summary, 3, "T-bill", cashColor, vals.get(6), vals.get(7), vals.get(8), cashScore, hold == HOLD_BOND)
+    string asOf = na(asOfTime) ? "n/a" : str.format_time(asOfTime, "yyyy-MM-dd", TZ)
+    summary.cell(0, 4, "as of " + asOf + (monthEndMode or anchorIsMonthEnd ? " (month end)" : ""), text_color = chart.fg_color, text_halign = text.align_left)
+    summary.merge_cells(0, 4, 4, 4)
+
+// ───────────────────────────── Alerts ─────────────────────────────
+alertcondition(changed,                       "Dual momentum: signal changed",  "Dual momentum signal changed")
+alertcondition(changed and hold == HOLD_US,   "Dual momentum: switch to US",    "Dual momentum: hold the US equity fund")
+alertcondition(changed and hold == HOLD_INTL, "Dual momentum: switch to Intl",  "Dual momentum: hold the international equity fund")
+alertcondition(changed and hold == HOLD_BOND, "Dual momentum: switch to bonds", "Dual momentum: hold the bond fund")
